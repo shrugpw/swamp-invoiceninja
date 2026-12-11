@@ -4561,9 +4561,27 @@ const UserSyncSchema = z.object({
   at: z.string(),
 });
 
+// ADDITIVE (setTaskStatus, design/specs/hris-phase1.spec.md phase-1b) — the
+// outcome of ONE setTaskStatus apply. No PII: taskId/number/statusId/action
+// only. Mirrors timeLogSync's single-item-write shape (not a fan-out
+// *Sync/*SyncErrors pair -- this is a single PUT, same tier as logTaskTime).
+const TaskStatusSyncSchema = z.object({
+  taskId: z.string().nullable(),
+  number: z.string().nullable().describe(
+    "The caller's taskNumber, when that (not taskId) resolved the task.",
+  ),
+  statusId: z.string(),
+  action: z.enum(["updated", "already-set", "error"]),
+  reason: z.string().nullable().default(null).describe(
+    "Set only on an `error` row (not-found, invalid, or a GET/PUT that threw).",
+  ),
+  dryRun: z.boolean(),
+  at: z.string(),
+});
+
 export const model = {
   type: "@shrug/invoiceninja",
-  version: "2026.11.09.1",
+  version: "2026.12.11.1",
   description:
     "Invoice Ninja v5 (/api/v1): read invoices/payments/expenses + mapping " +
     "lists, an idempotent gated-write upsertExpense (dedup on custom_value1), a " +
@@ -4758,6 +4776,21 @@ export const model = {
         "unset. Additive — the new field is optional and scoped to the write; " +
         "read-only / non-user-write instances are unaffected, so this is a no-op " +
         "attribute migration.",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
+    {
+      toVersion: "2026.12.11.1",
+      description:
+        "Add setTaskStatus (design/specs/hris-phase1.spec.md phase-1b): a " +
+        "gated single-item writer that resolves a task (taskId, or " +
+        "taskNumber -> custom_value1, same TRASH-EXCLUSIVE resolution as " +
+        "logTaskTime) and PUTs /tasks/{id} with the given status_id -- " +
+        "upsertTasks is create-only and cannot flip status on an existing " +
+        "task, which this closes. Idempotent: a task already at the target " +
+        "statusId is a no-op (action:'already-set', no PUT). dryRun " +
+        "(default cfg.dryRun, true) previews without writing. Additive -- " +
+        "new method + taskStatusSync resource only; globalArguments " +
+        "unchanged, so this is a no-op attribute migration.",
       upgradeAttributes: (old: Record<string, unknown>) => old,
     },
   ],
@@ -5106,6 +5139,14 @@ export const model = {
       // the infinite/gc-20 treatment the PII-free *Sync audits use.
       lifetime: "1h",
       garbageCollection: 1,
+    },
+    "taskStatusSync": {
+      description:
+        "Outcome of ONE setTaskStatus apply (design/specs/hris-phase1.spec.md " +
+        "phase-1b) -- taskId/number/statusId/action only. No PII.",
+      schema: TaskStatusSyncSchema,
+      lifetime: "infinite",
+      garbageCollection: 20,
     },
   },
   files: {
@@ -8609,6 +8650,53 @@ export const model = {
         return { dataHandles: [handle] };
       },
     },
+    // --- setTaskStatus (design/specs/hris-phase1.spec.md phase-1b) ---
+    setTaskStatus: {
+      description:
+        "Resolve a task (taskId, or taskNumber -> custom_value1, same " +
+        "TRASH-EXCLUSIVE resolution logTaskTime uses), and PUT /tasks/{id} " +
+        "-> {status_id: statusId} when the task's current status_id " +
+        "differs. upsertTasks is create-only and cannot flip status on an " +
+        "existing task -- this closes that gap (decision J, design/hris-" +
+        "extension.md 4a/11). Idempotent: a task already at the target " +
+        "statusId is a no-op (action:'already-set', no PUT). `statusId` " +
+        "is an IN task_status hashid (task statuses are account-defined " +
+        "entities with their own ids, unlike invoices' fixed numeric " +
+        "status_id) -- resolve the real id via the IN UI/API before " +
+        "calling this; it is never looked up by name here. dryRun " +
+        "(default true) returns the would-be outcome and does NOT PUT. " +
+        "-> taskStatusSync (no PII).",
+      arguments: z.object({
+        taskId: z.string().regex(
+          /^[A-Za-z0-9]+$/,
+          "IN hashid must be alphanumeric (no path separators)",
+        ).optional(),
+        taskNumber: z.string().min(1).optional().describe(
+          "Resolves via custom_value1 (the task-write dedup key, §3) when " +
+            "taskId is absent. Matched against a LIVE task only.",
+        ),
+        statusId: z.string().regex(
+          /^[A-Za-z0-9]+$/,
+          "IN hashid must be alphanumeric (no path separators)",
+        ),
+        dryRun: z.boolean().optional().describe(
+          "Overrides cfg.dryRun; default cfg.dryRun (true) → no PUT.",
+        ),
+      }).refine(
+        (v) => Boolean(v.taskId) || Boolean(v.taskNumber),
+        { message: "one of taskId or taskNumber is required" },
+      ),
+      execute: (
+        args: {
+          taskId?: string;
+          taskNumber?: string;
+          statusId: string;
+          dryRun?: boolean;
+          _fetch?: FetchLike;
+        },
+        context: ExecuteContext,
+      ): Promise<ExecuteResult> => runSetTaskStatus(args, context),
+    },
   },
 };
 
@@ -8812,6 +8900,128 @@ async function runLogTaskTime(
       number: args.taskId !== undefined ? null : args.taskNumber ?? null,
       date: args.date,
       hours: args.hours,
+      action,
+      reason,
+      dryRun,
+      at: now(),
+    },
+  );
+  return { dataHandles: [handle] };
+}
+
+/**
+ * Shared executor for setTaskStatus (phase-1b, design/hris-extension.md 4a/
+ * 11 decision J). Resolves the task (taskId directly, or taskNumber ->
+ * custom_value1, TRASH-EXCLUSIVE -- only a LIVE task may have its status
+ * flipped, mirroring {@link runLogTaskTime}'s resolution), GETs its CURRENT
+ * status_id right before the compare (minimizing the TOCTOU window, same
+ * discipline as runTaskTimer/runLogTaskTime), and PUTs `{status_id}` only
+ * when it differs AND `dryRun` is false. A resolution or wire failure is
+ * CAUGHT and recorded as an `error` row on `taskStatusSync` (never thrown
+ * past this boundary), matching logTaskTime's audit contract.
+ */
+async function runSetTaskStatus(
+  args: {
+    taskId?: string;
+    taskNumber?: string;
+    statusId: string;
+    dryRun?: boolean;
+    _fetch?: FetchLike;
+  },
+  context: ExecuteContext,
+): Promise<ExecuteResult> {
+  const cfg = context.globalArgs;
+  const dryRun = args.dryRun ?? cfg.dryRun;
+  const now = () => new Date().toISOString();
+  let taskId: string | null = null;
+  let action: "updated" | "already-set" | "error" = "error";
+  let reason: string | null = null;
+  try {
+    // Defense-in-depth: re-assert the guards even though zod already
+    // validates them at the schema boundary -- tests (and any non-zod
+    // caller) reach execute directly.
+    if (args.taskId !== undefined && !TASK_ID_CHARSET.test(args.taskId)) {
+      throw new Error(
+        `setTaskStatus: task id "${args.taskId}" must be alphanumeric ` +
+          "(no path separators)",
+      );
+    }
+    if (!TASK_ID_CHARSET.test(args.statusId)) {
+      throw new Error(
+        `setTaskStatus: status id "${args.statusId}" must be alphanumeric ` +
+          "(no path separators)",
+      );
+    }
+
+    if (args.taskId !== undefined) {
+      taskId = args.taskId;
+    } else {
+      // Resolve by number -> custom_value1, mirroring logTaskTime's
+      // TRASH-EXCLUSIVE lookup (only a LIVE task's status can be flipped).
+      const rows = await inFetchAll(
+        cfg,
+        "tasks",
+        [["filter", args.taskNumber!]],
+        args._fetch,
+        context.logger,
+      );
+      const match = rows.find(
+        (row) => strOrNull(row.custom_value1) === args.taskNumber,
+      );
+      if (!match) {
+        throw new Error(
+          `setTaskStatus: no live task found for number "${args.taskNumber}"`,
+        );
+      }
+      const matchId = strOrNull(match.id);
+      // Defense-in-depth: a resolved id MUST still clear the path-safety
+      // charset before it is ever interpolated into a GET/PUT path, even
+      // though it came from IN's own response.
+      if (matchId === null || !TASK_ID_CHARSET.test(matchId)) {
+        throw new Error("setTaskStatus: resolved task id is invalid");
+      }
+      taskId = matchId;
+    }
+
+    const json = await inFetch(cfg, "GET", `tasks/${taskId}`, {}, args._fetch);
+    const raw = (json.data ?? {}) as Record<string, unknown>;
+    const currentStatusId = strOrNull(raw.status_id);
+    const changed = currentStatusId !== args.statusId;
+    action = changed ? "updated" : "already-set";
+
+    if (changed && !dryRun) {
+      await inFetch(
+        cfg,
+        "PUT",
+        `tasks/${taskId}`,
+        { body: { status_id: args.statusId } },
+        args._fetch,
+      );
+    }
+    context.logger.info(
+      "setTaskStatus {taskId}: {action} (statusId={statusId}, dryRun={dryRun})",
+      { taskId, action, statusId: args.statusId, dryRun },
+    );
+  } catch (e) {
+    action = "error";
+    reason = e instanceof Error ? e.message : String(e);
+    context.logger.warning("setTaskStatus failed: {reason}", { reason });
+  }
+  // The resource-name segment: prefer the resolved (charset-safe) taskId.
+  // When task resolution failed we fall back to the caller's raw
+  // taskNumber, sanitized to a safe charset (mirrors runLogTaskTime).
+  const nameSegment = taskId ??
+    (args.taskNumber != null
+      ? args.taskNumber.replace(/[^A-Za-z0-9._-]/g, "_")
+      : null) ??
+    "unresolved";
+  const handle = await context.writeResource(
+    "taskStatusSync",
+    `taskStatusSync:${nameSegment}`,
+    {
+      taskId,
+      number: args.taskId !== undefined ? null : args.taskNumber ?? null,
+      statusId: args.statusId,
       action,
       reason,
       dryRun,

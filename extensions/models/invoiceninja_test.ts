@@ -9566,3 +9566,210 @@ Deno.test("invoiceTasks: a POST that throws -> skip post-failed, sync row + erro
     1, // only the pre-POST classify fetch; no post-write read-back
   );
 });
+
+// ===========================================================================
+// setTaskStatus (design/specs/hris-phase1.spec.md phase-1b). Depersonalized
+// fixtures (Avery Kim / Acme Collective) -- no real names/emails/ids.
+// ===========================================================================
+
+/**
+ * A fake {@link FetchLike} for setTaskStatus: GET `tasks/{id}` returns
+ * `{id, status_id: opts.statusId}`; GET `tasks?filter=…` (the taskNumber
+ * resolution path) returns `opts.listRows`; any PUT succeeds.
+ */
+function taskStatusFetcher(
+  opts: {
+    id?: string;
+    statusId?: string;
+    listRows?: Array<Record<string, unknown>>;
+  } = {},
+): { f: FetchLike; calls: WFetchRec[] } {
+  const calls: WFetchRec[] = [];
+  const id = opts.id ?? "task1";
+  const f: FetchLike = (url, init) => {
+    calls.push({
+      url,
+      method: init?.method,
+      headers: init?.headers,
+      body: init?.body,
+    });
+    const method = init?.method ?? "GET";
+    if (method === "PUT") {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        json: () => Promise.resolve({ data: { id } }),
+      });
+    }
+    const pathname = new URL(url).pathname;
+    if (pathname.endsWith("/tasks")) {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        json: () =>
+          Promise.resolve({
+            data: opts.listRows ?? [],
+            meta: { pagination: { current_page: 1, total_pages: 1 } },
+          }),
+      });
+    }
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      statusText: "OK",
+      json: () =>
+        Promise.resolve({ data: { id, status_id: opts.statusId ?? null } }),
+    });
+  };
+  return { f, calls };
+}
+
+/** The `status_id` from the single recorded PUT body. */
+function putStatusId(calls: WFetchRec[]): unknown {
+  const put = calls.find((c) => c.method === "PUT");
+  if (!put || !put.body) throw new Error("no PUT body recorded");
+  return (JSON.parse(put.body) as Record<string, unknown>).status_id;
+}
+
+Deno.test("setTaskStatus: differing status -> PUTs status_id, action updated [STS-01]", async () => {
+  const { f, calls } = taskStatusFetcher({ id: "abc123", statusId: "old1" });
+  const { context, writes } = stubContext();
+  await model.methods.setTaskStatus.execute(
+    // deno-lint-ignore no-explicit-any
+    {
+      taskId: "abc123",
+      statusId: "new1",
+      dryRun: false,
+      _fetch: f,
+    } as any,
+    context,
+  );
+  assertEquals(putCount(calls), 1);
+  assertEquals(putStatusId(calls), "new1");
+  assertEquals(writes[0].spec, "taskStatusSync");
+  assertEquals(writes[0].data.action, "updated");
+  assertEquals(writes[0].data.taskId, "abc123");
+  assertEquals(writes[0].data.statusId, "new1");
+  assertEquals(writes[0].data.dryRun, false);
+});
+
+Deno.test("setTaskStatus: already at the target status -> already-set, NO PUT [STS-02]", async () => {
+  const { f, calls } = taskStatusFetcher({ id: "abc123", statusId: "same1" });
+  const { context, writes } = stubContext();
+  await model.methods.setTaskStatus.execute(
+    // deno-lint-ignore no-explicit-any
+    {
+      taskId: "abc123",
+      statusId: "same1",
+      dryRun: false,
+      _fetch: f,
+    } as any,
+    context,
+  );
+  assertEquals(putCount(calls), 0);
+  assertEquals(writes[0].data.action, "already-set");
+});
+
+Deno.test("setTaskStatus: dryRun (default true) returns the would-be outcome and NEVER PUTs [STS-03]", async () => {
+  const { f, calls } = taskStatusFetcher({ id: "abc123", statusId: "old1" });
+  const { context, writes } = stubContext(); // CFG.dryRun === true
+  await model.methods.setTaskStatus.execute(
+    // deno-lint-ignore no-explicit-any
+    { taskId: "abc123", statusId: "new1", _fetch: f } as any,
+    context,
+  );
+  assertEquals(putCount(calls), 0);
+  assertEquals(writes[0].data.action, "updated"); // would-be outcome
+  assertEquals(writes[0].data.dryRun, true);
+});
+
+Deno.test("setTaskStatus: resolves via taskNumber -> custom_value1 before reading/comparing [STS-04]", async () => {
+  const { f, calls } = taskStatusFetcher({
+    id: "taskX9",
+    statusId: "old1",
+    listRows: [{ id: "taskX9", custom_value1: "T-9" }],
+  });
+  const { context, writes } = stubContext();
+  await model.methods.setTaskStatus.execute(
+    // deno-lint-ignore no-explicit-any
+    {
+      taskNumber: "T-9",
+      statusId: "new1",
+      dryRun: false,
+      _fetch: f,
+    } as any,
+    context,
+  );
+  assertEquals(putCount(calls), 1);
+  assertEquals(
+    calls.find((c) => c.method === "PUT")!.url.includes("/tasks/taskX9"),
+    true,
+  );
+  assertEquals(writes[0].data.taskId, "taskX9");
+  assertEquals(writes[0].data.number, "T-9");
+});
+
+Deno.test("setTaskStatus: no live task matches the number -> error row, NO PUT [STS-05]", async () => {
+  const { f, calls } = taskStatusFetcher({ listRows: [] });
+  const { context, writes } = stubContext();
+  await model.methods.setTaskStatus.execute(
+    // deno-lint-ignore no-explicit-any
+    {
+      taskNumber: "T-missing",
+      statusId: "new1",
+      dryRun: false,
+      _fetch: f,
+    } as any,
+    context,
+  );
+  assertEquals(putCount(calls), 0);
+  assertEquals(writes[0].data.action, "error");
+  assertEquals(
+    (writes[0].data.reason as string).includes("no live task found"),
+    true,
+  );
+});
+
+Deno.test("setTaskStatus: a path-traversal taskId is rejected before any fetch -- error row, not a throw [STS-06]", async () => {
+  const { f, calls } = taskStatusFetcher({});
+  const { context, writes } = stubContext();
+  await model.methods.setTaskStatus.execute(
+    // deno-lint-ignore no-explicit-any
+    {
+      taskId: "../../users/5",
+      statusId: "new1",
+      dryRun: false,
+      _fetch: f,
+    } as any,
+    context,
+  );
+  assertEquals(calls.length, 0); // never reached the network seam
+  assertEquals(writes[0].data.action, "error");
+  assertEquals(
+    (writes[0].data.reason as string).includes("alphanumeric"),
+    true,
+  );
+});
+
+Deno.test("setTaskStatus: a malformed statusId is rejected before any fetch -- error row [STS-07]", async () => {
+  const { f, calls } = taskStatusFetcher({});
+  const { context, writes } = stubContext();
+  await model.methods.setTaskStatus.execute(
+    // deno-lint-ignore no-explicit-any
+    {
+      taskId: "abc123",
+      statusId: "not a hashid!",
+      dryRun: false,
+      _fetch: f,
+    } as any,
+    context,
+  );
+  assertEquals(calls.length, 0);
+  assertEquals(writes[0].data.action, "error");
+  assertEquals(
+    (writes[0].data.reason as string).includes("alphanumeric"),
+    true,
+  );
+});
